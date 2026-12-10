@@ -101,6 +101,7 @@ function todayCount() {
 }
 function showHome() {
   state = null;
+  const resume = savedSession();
   window.scrollTo(0, 0);
   DB.prefs = prefs; save(DB);
   const topics = topicsOf(prefs.subject);
@@ -110,6 +111,7 @@ function showHome() {
   const subjChip = (v, label) => `<button class="chip ${prefs.subject === v ? 'on' : ''}" data-subj="${h(v)}">${h(label)}</button>`;
   const modeChip = (v, label) => `<button class="chip ${prefs.mode === v ? 'on' : ''}" data-mode="${v}">${label}</button>`;
   $app.innerHTML = `
+    ${resume ? `<div class="card"><h2>中断した出題があります（${resume.i + 1}/${resume.qs.length}問目）</h2><button class="btn" id="resume">続きから再開</button><button class="btn sub" id="discard">破棄する</button></div>` : ''}
     <div class="card">
       <h2>科目</h2>
       <div class="chips">${subjChip('all', 'すべて')}${SUBJECTS.map((s) => subjChip(s, s)).join('')}</div>
@@ -125,6 +127,10 @@ function showHome() {
   $app.querySelectorAll('[data-mode]').forEach((b) => b.onclick = () => { prefs.mode = b.dataset.mode; showHome(); });
   document.getElementById('topic').onchange = (e) => { prefs.topic = e.target.value; showHome(); };
   document.getElementById('start').onclick = () => startSession(pick(cands, SESSION_SIZE));
+  if (resume) {
+    document.getElementById('resume').onclick = () => { state = resume; renderQ(); };
+    document.getElementById('discard').onclick = () => { localStorage.removeItem(SESSION_KEY); showHome(); };
+  }
 }
 function statRow(name, a, extra = '') {
   const pct = a.pct;
@@ -137,8 +143,30 @@ function statRow(name, a, extra = '') {
 /* ---------- 出題 ---------- */
 function startSession(qs) {
   state = { qs, i: 0, results: [], answered: false };
+  saveSession();
   renderQ();
 }
+// iPhoneでアプリを切り替えるとページが再読み込みされることがあるので、出題中の状態を保存しておく
+const SESSION_KEY = 'ca1.session';
+const DRAFT_KEY = 'ca1.drafts';
+function saveSession() {
+  if (!state) { localStorage.removeItem(SESSION_KEY); return; }
+  localStorage.setItem(SESSION_KEY, JSON.stringify({ ids: state.qs.map((q) => q.id), i: state.i,
+    results: state.results.map((r) => ({ id: r.q.id, ok: r.ok })) }));
+}
+function savedSession() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+    if (!s) return null;
+    const byId = Object.fromEntries(ALL.map((q) => [q.id, q]));
+    const qs = s.ids.map((id) => byId[id]).filter(Boolean);
+    if (qs.length !== s.ids.length || s.i >= qs.length) return null;
+    return { qs, i: s.i, results: s.results.map((r) => ({ q: byId[r.id], ok: r.ok })).filter((r) => r.q), answered: false };
+  } catch (e) { return null; }
+}
+function drafts() { try { return JSON.parse(localStorage.getItem(DRAFT_KEY) || '{}'); } catch (e) { return {}; } }
+function getDraft(id) { return drafts()[id] || ''; }
+function setDraft(id, text) { const d = drafts(); if (text) d[id] = text; else delete d[id]; localStorage.setItem(DRAFT_KEY, JSON.stringify(d)); }
 function renderQ() {
   window.scrollTo(0, 0);
   const q = state.qs[state.i];
@@ -148,7 +176,12 @@ function renderQ() {
   if (q.type === 'tf') body = `<div class="tf"><button data-tf="1">○</button><button data-tf="0">×</button></div>`;
   else if (q.type === 'choice') body = q.choices.map((c, i) => `<button class="choice" data-ch="${i}">${'アイウエオカキク'[i]}　${h(c)}</button>`).join('');
   else if (q.type === 'number') body = keypadHTML(q);
-  else if (q.type === 'recall' || q.type === 'essay') body = `<button class="btn sub" id="reveal">${q.type === 'essay' ? '模範解答を見る' : '答えを見る'}</button>`;
+  else if (q.type === 'essay') body = `
+    <textarea id="mine" class="mine" rows="8" placeholder="ここに自分の解答を書く（下書きは自動保存）">${h(getDraft(q.id))}</textarea>
+    <div class="small" id="count" style="text-align:right"></div>
+    <button class="copybtn" id="copyprompt">📋 AI添削用にコピー</button>
+    <button class="btn sub" id="reveal">模範解答を見る</button>`;
+  else if (q.type === 'recall') body = `<button class="btn sub" id="reveal">答えを見る</button>`;
   $app.innerHTML = `
     <div class="meta"><span>${h(q.subject)} ／ ${h(q.topic)}</span><span>${state.i + 1} / ${n}</span></div>
     <div class="progress"><div style="width:${(state.i / n) * 100}%"></div></div>
@@ -163,6 +196,7 @@ function renderQ() {
   });
   if (q.type === 'number') bindKeypad(q);
   if (q.type === 'recall' || q.type === 'essay') document.getElementById('reveal').onclick = (e) => { e.target.remove(); selfGrade(q); };
+  if (q.type === 'essay') bindEssay(q);
 }
 function answerText(q) {
   if (q.type === 'tf') return q.answer ? '○' : '×';
@@ -189,23 +223,52 @@ function judge(q, ok, yours) {
   nx.onclick = next;
   nx.scrollIntoView({ behavior: 'smooth', block: 'end' });
 }
+function bindEssay(q) {
+  const ta = document.getElementById('mine'), cnt = document.getElementById('count');
+  const upd = () => { cnt.textContent = ta.value.replace(/\s/g, '').length + '字'; };
+  ta.oninput = () => { setDraft(q.id, ta.value); upd(); };
+  upd();
+  document.getElementById('copyprompt').onclick = () => {
+    if (!ta.value.trim()) { toast('先に自分の解答を入力してください'); ta.focus(); return; }
+    copy(reviewPrompt(q, ta.value.trim()));
+  };
+}
+function reviewPrompt(q, mine) {
+  return `あなたは建設業経理士検定試験1級「${q.subject}」の採点者です。次の記述問題に対する私の解答を添削してください。
+
+【論点】${q.topic}
+【問題】
+${q.q}
+
+【模範解答】
+${q.answer}
+${q.exp ? `\n【採点のポイント】\n${q.exp}\n` : ''}
+【私の解答】（${mine.replace(/\s/g, '').length}字）
+${mine}
+
+以下の形式で答えてください。
+1. 点数（10点満点）と一言評価
+2. 押さえられているキーワード／抜けているキーワード
+3. 誤り・不正確な表現・論理の飛躍の指摘
+4. 私の解答をベースにした改善例（本試験の解答欄に書ける分量で）`;
+}
 function selfGrade(q) {
   const isEssay = q.type === 'essay';
   document.getElementById('fb').innerHTML = `
     <div class="model">${h(q.answer)}</div>
-    ${isEssay ? '<button class="copybtn" id="copy">📋 模範解答をコピー</button>' : ''}
     ${q.exp ? `<div class="exp">${h(q.exp)}</div>` : ''}
     <p class="small" style="margin:10px 0 0">${isEssay ? '要点（キーワード）を押さえて書けましたか？' : '答えられましたか？'}</p>
     <div class="row"><button class="btn ok" data-sg="1">○ できた</button><button class="btn ng" data-sg="0">× できなかった</button></div>`;
-  if (isEssay) document.getElementById('copy').onclick = () => copy(q.answer);
   $app.querySelectorAll('[data-sg]').forEach((b) => b.onclick = () => {
     const ok = b.dataset.sg === '1';
     record(q.id, ok); state.results.push({ q, ok });
+    if (isEssay) setDraft(q.id, '');
     next();
   });
 }
 function next() {
   state.i++;
+  saveSession();
   if (state.i < state.qs.length) renderQ(); else showResult();
 }
 
@@ -285,7 +348,7 @@ function showResult() {
   if (DB.sessions.length > 500) DB.sessions = DB.sessions.slice(-500);
   save(DB);
   const wrong = rs.filter((r) => !r.ok);
-  state = null;
+  state = null; saveSession();
   $app.innerHTML = `
     <div class="card"><div class="big">${c} / ${rs.length}</div><p class="small" style="text-align:center;margin:0">正答率 ${Math.round((c / rs.length) * 100)}%</p></div>
     <div class="card"><h2>今回の問題</h2>${rs.map((r) => `<div class="res-item"><span class="m ${r.ok ? 'ok' : 'ng'}">${r.ok ? '○' : '×'}</span><span><span class="small">${h(r.q.subject)}／${h(r.q.topic)}</span><br>${h(r.q.q.length > 60 ? r.q.q.slice(0, 60) + '…' : r.q.q)}</span></div>`).join('')}

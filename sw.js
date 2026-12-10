@@ -1,5 +1,5 @@
 // オフライン対応：ネット優先、つながらない時はキャッシュを使う
-const CACHE = 'ca1-v1';
+const CACHE = 'ca1-v2';
 self.addEventListener('install', (e) => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (e) => {
