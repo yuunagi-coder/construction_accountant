@@ -8,6 +8,7 @@ const STORE_KEY = 'ca1.v1';
 const SUBJECTS = ['財務諸表', '財務分析', '原価計算'];
 
 let ALL = [];          // 全問題
+let TERMS = [];        // 用語（data/terms.json）
 let state = null;      // 出題中の状態
 let prefs = { subject: 'all', topic: 'all', mode: 'auto' };
 
@@ -42,6 +43,10 @@ async function init() {
       seen.add(q.id);
       ALL.push(q);
     }));
+    if (man.terms) {
+      const t = await fetch('data/' + man.terms, { cache: 'no-cache' }).then((r) => r.json());
+      TERMS = t.terms || [];
+    }
   } catch (e) {
     $app.innerHTML = `<div class="card">問題データを読み込めませんでした。<br><span class="small">${h(e.message)}</span></div>`;
     return;
@@ -75,6 +80,28 @@ function pick(list, n) {
     out.push(items.splice(i, 1)[0].q);
   }
   return out;
+}
+/* ---------- 用語4択 ---------- */
+function termPool() { return TERMS.filter((t) => prefs.subject === 'all' || t.subject === prefs.subject); }
+function termCandidates() {
+  let list = termPool();
+  if (prefs.mode === 'wrong') list = list.filter((t) => DB.q[t.id] && !DB.q[t.id].lastOk);
+  if (prefs.mode === 'new') list = list.filter((t) => !DB.q[t.id]);
+  return list;
+}
+// 正解の用語と、同じグループ（足りなければ同じ科目）の紛らわしい用語3つで4択を作る
+function makeTermQ(t) {
+  const same = shuffle(TERMS.filter((x) => x.id !== t.id && x.group === t.group));
+  const subj = shuffle(TERMS.filter((x) => x.id !== t.id && x.group !== t.group && x.subject === t.subject));
+  const others = same.concat(subj).slice(0, 3);
+  const opts = shuffle([t].concat(others));
+  return { id: t.id, subject: t.subject, topic: t.group, type: 'term', term: t.term,
+    q: `「${t.term}」の説明として正しいものはどれか。`,
+    choices: opts.map((o) => ({ text: o.def, term: o.term })), answer: opts.indexOf(t) };
+}
+function startTerms() {
+  const c = termCandidates();
+  startSession(pick(c, SESSION_SIZE).map(makeTermQ), 'term');
 }
 function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 function candidates() {
@@ -122,11 +149,17 @@ function showHome() {
       <button class="btn" id="start" ${cands.length ? '' : 'disabled'}>${cands.length ? `${Math.min(SESSION_SIZE, cands.length)}問スタート` : '該当する問題がありません'}</button>
       <p class="small" style="text-align:center;margin:6px 0 0">対象 ${cands.length}問 ／ 今日解いた数 ${todayCount()}問</p>
     </div>
+    <div class="card"><h2>用語の意味（4択）</h2>
+      <p class="small" style="margin:0">用語を見て、正しい説明を4つから選びます。科目・出題方法は上の設定を使います。</p>
+      <button class="btn" id="startterm" ${termCandidates().length ? '' : 'disabled'}>${termCandidates().length ? `用語4択 ${Math.min(SESSION_SIZE, termCandidates().length)}問スタート` : '該当する用語がありません'}</button>
+      <p class="small" style="text-align:center;margin:6px 0 0">対象 ${termCandidates().length}語 ／ 正答率 ${accuracy(termPool()).pct == null ? '—' : accuracy(termPool()).pct + '%'}</p>
+    </div>
     <div class="card"><h2>科目別の正答率</h2>${SUBJECTS.map((s) => statRow(s, accuracy(ALL.filter((q) => q.subject === s)))).join('')}</div>`;
   $app.querySelectorAll('[data-subj]').forEach((b) => b.onclick = () => { prefs.subject = b.dataset.subj; prefs.topic = 'all'; showHome(); });
   $app.querySelectorAll('[data-mode]').forEach((b) => b.onclick = () => { prefs.mode = b.dataset.mode; showHome(); });
   document.getElementById('topic').onchange = (e) => { prefs.topic = e.target.value; showHome(); };
   document.getElementById('start').onclick = () => startSession(pick(cands, SESSION_SIZE));
+  document.getElementById('startterm').onclick = startTerms;
   if (resume) {
     document.getElementById('resume').onclick = () => { state = resume; renderQ(); };
     document.getElementById('discard').onclick = () => { localStorage.removeItem(SESSION_KEY); showHome(); };
@@ -141,8 +174,8 @@ function statRow(name, a, extra = '') {
 }
 
 /* ---------- 出題 ---------- */
-function startSession(qs) {
-  state = { qs, i: 0, results: [], answered: false };
+function startSession(qs, kind = 'quiz') {
+  state = { qs, i: 0, results: [], answered: false, kind };
   saveSession();
   renderQ();
 }
@@ -151,17 +184,18 @@ const SESSION_KEY = 'ca1.session';
 const DRAFT_KEY = 'ca1.drafts';
 function saveSession() {
   if (!state) { localStorage.removeItem(SESSION_KEY); return; }
-  localStorage.setItem(SESSION_KEY, JSON.stringify({ ids: state.qs.map((q) => q.id), i: state.i,
-    results: state.results.map((r) => ({ id: r.q.id, ok: r.ok })) }));
+  localStorage.setItem(SESSION_KEY, JSON.stringify({ items: state.qs.map((q) => (q.type === 'term' ? q : q.id)), i: state.i,
+    oks: state.results.map((r) => r.ok), kind: state.kind || 'quiz' }));
 }
 function savedSession() {
   try {
     const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
     if (!s) return null;
+    if (!s.items) return null;
     const byId = Object.fromEntries(ALL.map((q) => [q.id, q]));
-    const qs = s.ids.map((id) => byId[id]).filter(Boolean);
-    if (qs.length !== s.ids.length || s.i >= qs.length) return null;
-    return { qs, i: s.i, results: s.results.map((r) => ({ q: byId[r.id], ok: r.ok })).filter((r) => r.q), answered: false };
+    const qs = s.items.map((x) => (typeof x === 'string' ? byId[x] : x)).filter(Boolean);
+    if (qs.length !== s.items.length || s.i >= qs.length) return null;
+    return { qs, i: s.i, kind: s.kind, results: s.oks.slice(0, s.i).map((ok, k) => ({ q: qs[k], ok })), answered: false };
   } catch (e) { return null; }
 }
 function drafts() { try { return JSON.parse(localStorage.getItem(DRAFT_KEY) || '{}'); } catch (e) { return {}; } }
@@ -174,6 +208,7 @@ function renderQ() {
   const n = state.qs.length;
   let body = '';
   if (q.type === 'tf') body = `<div class="tf"><button data-tf="1">○</button><button data-tf="0">×</button></div>`;
+  else if (q.type === 'term') body = q.choices.map((c, i) => `<button class="choice" data-tc="${i}">${'アイウエ'[i]}　${h(c.text)}<div class="termnote" hidden></div></button>`).join('');
   else if (q.type === 'choice') body = q.choices.map((c, i) => `<button class="choice" data-ch="${i}">${'アイウエオカキク'[i]}　${h(c)}</button>`).join('');
   else if (q.type === 'number') body = keypadHTML(q);
   else if (q.type === 'essay') body = `
@@ -187,6 +222,18 @@ function renderQ() {
     <div class="progress"><div style="width:${(state.i / n) * 100}%"></div></div>
     <div class="card"><div class="qtext">${h(q.q)}</div>${body}<div id="fb"></div></div>`;
   if (q.type === 'tf') $app.querySelectorAll('[data-tf]').forEach((b) => b.onclick = () => judge(q, (b.dataset.tf === '1') === q.answer, b.dataset.tf === '1' ? '○' : '×'));
+  if (q.type === 'term') $app.querySelectorAll('[data-tc]').forEach((b) => b.onclick = () => {
+    if (state.answered) return;
+    const i = +b.dataset.tc;
+    $app.querySelectorAll('[data-tc]').forEach((x) => {
+      const k = +x.dataset.tc, c = q.choices[k], note = x.querySelector('.termnote');
+      note.hidden = false;
+      note.innerHTML = k === q.answer ? `✓ 正解：「${h(c.term)}」の説明` : `→ これは「<b>${h(c.term)}</b>」の説明`;
+      if (k === q.answer) x.classList.add('correct');
+    });
+    if (i !== q.answer) b.classList.add('wrong');
+    judge(q, i === q.answer);
+  });
   if (q.type === 'choice') $app.querySelectorAll('[data-ch]').forEach((b) => b.onclick = () => {
     if (state.answered) return;
     const i = +b.dataset.ch;
@@ -209,7 +256,7 @@ function judge(q, ok, yours) {
   state.answered = true;
   record(q.id, ok);
   state.results.push({ q, ok });
-  const showAns = q.type !== 'choice';
+  const showAns = q.type !== 'choice' && q.type !== 'term';
   document.getElementById('fb').innerHTML = `
     <div class="feedback ${ok ? 'ok' : 'ng'}">
       <div class="mark">${ok ? '○ 正解' : '× 不正解'}</div>
@@ -344,7 +391,8 @@ function evaluate(s) {
 function showResult() {
   window.scrollTo(0, 0);
   const rs = state.results, c = rs.filter((r) => r.ok).length;
-  DB.sessions.push({ at: Date.now(), subject: prefs.subject, total: rs.length, correct: c });
+  const kind = state.kind || 'quiz';
+  DB.sessions.push({ at: Date.now(), subject: prefs.subject, total: rs.length, correct: c, kind });
   if (DB.sessions.length > 500) DB.sessions = DB.sessions.slice(-500);
   save(DB);
   const wrong = rs.filter((r) => !r.ok);
@@ -358,10 +406,13 @@ function showResult() {
     <button class="btn sub" id="again">続けて次の10問</button>
     <button class="btn sub" id="home">ホームへ</button>`;
   if (wrong.length) {
-    document.getElementById('retry').onclick = () => startSession(shuffle(wrong.map((r) => r.q)));
+    document.getElementById('retry').onclick = () => startSession(shuffle(wrong.map((r) => (r.q.type === 'term' ? makeTermQ(TERMS.find((t) => t.id === r.q.id)) : r.q))), kind);
     document.getElementById('copywrong').onclick = () => copy(wrongText(wrong.map((r) => r.q)));
   }
-  document.getElementById('again').onclick = () => { const c2 = candidates(); c2.length ? startSession(pick(c2, SESSION_SIZE)) : showHome(); };
+  document.getElementById('again').onclick = () => {
+    if (kind === 'term') { termCandidates().length ? startTerms() : showHome(); return; }
+    const c2 = candidates(); c2.length ? startSession(pick(c2, SESSION_SIZE)) : showHome();
+  };
   document.getElementById('home').onclick = showHome;
 }
 function wrongText(qs) {
@@ -373,6 +424,7 @@ function wrongText(qs) {
 function showStats() {
   state = null; window.scrollTo(0, 0);
   const weak = ALL.filter((q) => DB.q[q.id] && !DB.q[q.id].lastOk);
+  const weakTerms = TERMS.filter((t) => DB.q[t.id] && !DB.q[t.id].lastOk);
   const recent = DB.sessions.slice(-10).reverse();
   $app.innerHTML = SUBJECTS.map((s) => {
     const qs = ALL.filter((q) => q.subject === s);
@@ -380,7 +432,14 @@ function showStats() {
       .sort((x, y) => (x.a.pct == null ? 101 : x.a.pct) - (y.a.pct == null ? 101 : y.a.pct));
     return `<div class="card"><h2>${h(s)}（論点別・苦手順）</h2>${statRow('合計', accuracy(qs))}${rows.map((r) => statRow(r.t, r.a)).join('')}</div>`;
   }).join('') + `
-    <div class="card"><h2>直近の成績</h2>${recent.length ? recent.map((s) => `<div class="stat-row"><span class="name">${new Date(s.at).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}　${h(s.subject === 'all' ? 'すべて' : s.subject)}</span><span class="pct">${s.correct}/${s.total}</span></div>`).join('') : '<p class="small">まだ記録がありません</p>'}</div>
+    <div class="card"><h2>用語4択（グループ別・苦手順）</h2>${SUBJECTS.map((s) => {
+      const ts = TERMS.filter((t) => t.subject === s);
+      const groups = [...new Set(ts.map((t) => t.group))].map((g) => ({ g, a: accuracy(ts.filter((t) => t.group === g)) }))
+        .sort((x, y) => (x.a.pct == null ? 101 : x.a.pct) - (y.a.pct == null ? 101 : y.a.pct));
+      return groups.map((x) => statRow(s + '／' + x.g, x.a)).join('');
+    }).join('')}
+    ${weakTerms.length ? `<p class="small" style="margin:8px 0 0">前回×の用語：${weakTerms.map((t) => h(t.term)).join('、')}</p>` : ''}</div>
+    <div class="card"><h2>直近の成績</h2>${recent.length ? recent.map((s) => `<div class="stat-row"><span class="name">${new Date(s.at).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}　${h(s.subject === 'all' ? 'すべて' : s.subject)}${s.kind === 'term' ? '（用語）' : ''}</span><span class="pct">${s.correct}/${s.total}</span></div>`).join('') : '<p class="small">まだ記録がありません</p>'}</div>
     <div class="card"><h2>前回×の問題（${weak.length}問）</h2>
       ${weak.length ? `<button class="copybtn" id="copyweak">📋 一覧をコピー（問題追加の依頼用）</button>` : '<p class="small">ありません</p>'}
     </div>

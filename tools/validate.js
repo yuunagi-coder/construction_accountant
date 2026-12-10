@@ -20,5 +20,16 @@ for (const f of man.files) {
     }
   }
 }
+if (man.terms) {
+  const t = JSON.parse(fs.readFileSync(path.join(dir, man.terms), 'utf8')).terms;
+  const groups = {};
+  for (const x of t) {
+    if (!x.id || ids.has(x.id)) err(x, 'id重複/なし'); ids.add(x.id);
+    if (!x.term || !x.def || !x.subject || !x.group) err(x, 'term/def/subject/groupが必要');
+    groups[x.subject] = (groups[x.subject] || 0) + 1;
+  }
+  for (const [s, c] of Object.entries(groups)) if (c < 4) console.error(`NG 用語：${s}は4語以上必要`), bad++;
+  console.log(`用語${t.length}語`);
+}
 console.log(`${n}問チェック、エラー${bad}件`);
 process.exit(bad ? 1 : 0);
